@@ -11,6 +11,41 @@ The Flutter app can stream independent music through its **Audius** search tab b
 
 The backend listens on `127.0.0.1:3000` by default. Before public launch, set up trusted proxy handling, distributed rate limits, database backups and account verification and recovery. The mobile app holds the bearer session in memory for the current app process. Sign out revokes the token when the server is reachable.
 
+## GitHub Actions deployment to Oracle
+
+The [backend workflow](../.github/workflows/backend-deploy.yml) tests pull requests. Backend changes pushed to `main` build on a GitHub Linux x64 runner and deploy the tested build and runtime dependencies to the Oracle VM. The Oracle service hosts the API and matching worker. Deployments check local health and restore the previous release if startup fails. Database migrations must remain compatible with the previous release for rollback.
+
+### One-time Oracle setup
+
+The workflow uses the existing `ubuntu` user's `qube-backend` systemd service, `~/apps/qube-backend/.env`, and Node in `~/.local/qube-node/bin/node`. Keep the existing backend files in place so the first deployment has a working rollback target. On Oracle, run:
+
+```bash
+cd "$HOME/apps/qube-backend"
+test -s dist/main.js && test -r .env
+ln -sT -- . current
+mkdir -p "$HOME/.config/systemd/user/qube-backend.service.d"
+cat > "$HOME/.config/systemd/user/qube-backend.service.d/releases.conf" <<'EOF'
+[Service]
+ExecStart=
+ExecStart=%h/.local/qube-node/bin/node --env-file=%h/apps/qube-backend/.env %h/apps/qube-backend/current/dist/main.js
+EOF
+systemctl --user daemon-reload
+systemctl --user restart qube-backend
+curl --fail --retry 10 --retry-connrefused --retry-delay 2 http://127.0.0.1:3000/api/health
+loginctl show-user ubuntu -p Linger
+```
+
+Keep the existing `WorkingDirectory`, port, and loopback binding. If linger is disabled, enable it with `sudo loginctl enable-linger ubuntu` so the service can run independently of SSH logins. The runner must be able to reach Oracle SSH on TCP 22. Keep the backend environment and provider credentials on Oracle.
+
+### GitHub environment
+
+1. Make a dedicated SSH deployment key on your PC with `ssh-keygen -t ed25519 -f "$env:USERPROFILE\.ssh\qube-actions"`. The workflow expects this automation key without a passphrase. Append its public `.pub` line to the Oracle user's `~/.ssh/authorized_keys`, with `restrict` before the key. Keep existing entries.
+2. In the repository, open **Settings → Environments → production**. Create environment variables `ORACLE_HOST` with the VM's public IP or hostname and `ORACLE_USER=ubuntu`.
+3. Add environment secret `ORACLE_SSH_KEY` containing the full dedicated private key. For `ORACLE_KNOWN_HOSTS`, copy the VM's public host key from the existing trusted SSH session using `cat /etc/ssh/ssh_host_ed25519_key.pub`. Enter a known-hosts line containing the same host as `ORACLE_HOST`, followed by the public key type and key, for example `137.23.40.141 ssh-ed25519 AAAA...`.
+4. Commit the workflow and deploy script, and push to `main`. For a repeat deploy without a code change, open **Actions → Qube backend → Run workflow** and select `main`.
+
+The workflow checks `http://127.0.0.1:3000/api/health` on Oracle. Check the public HTTPS health endpoint and the Vercel web player separately after the first deploy. The deploy switches `~/apps/qube-backend/current` and preserves the existing `.env`, Nginx configuration, and Supabase connection.
+
 ## Web player and encrypted liked songs
 
 The Next.js web player runs separately from the API. Build and start the API from `backend/` as above. In a second terminal, go to `frontend/`, run `npm install` and `npm run dev`, then open `http://127.0.0.1:8080/`. The dev player uses `http://127.0.0.1:3000` by default.

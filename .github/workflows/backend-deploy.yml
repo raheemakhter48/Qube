@@ -1,0 +1,89 @@
+name: Qube backend
+
+on:
+  pull_request:
+    paths:
+      - 'backend/**'
+      - '.github/workflows/backend-deploy.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'backend/**'
+      - '.github/workflows/backend-deploy.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      - name: Package the tested build
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          npm prune --omit=dev --no-audit --no-fund
+          tar -czf "$RUNNER_TEMP/qube-backend.tar.gz" dist node_modules
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          name: qube-backend
+          path: ${{ runner.temp }}/qube-backend.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: production
+    concurrency:
+      group: qube-backend-oracle-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: qube-backend
+          path: ${{ runner.temp }}
+      - name: Deploy and check health on Oracle
+        shell: bash
+        env:
+          ORACLE_HOST: ${{ vars.ORACLE_HOST }}
+          ORACLE_USER: ${{ vars.ORACLE_USER }}
+          ORACLE_SSH_KEY: ${{ secrets.ORACLE_SSH_KEY }}
+          ORACLE_KNOWN_HOSTS: ${{ secrets.ORACLE_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          [[ "$ORACLE_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          [[ "$ORACLE_USER" =~ ^[a-z_][a-z_0-9-]*$ ]]
+          test -n "$ORACLE_SSH_KEY"
+          test -n "$ORACLE_KNOWN_HOSTS"
+          umask 077
+          key_dir=$(mktemp -d)
+          trap 'rm -f -- "$key_dir/key" "$key_dir/known_hosts"; rmdir -- "$key_dir"' EXIT
+          printf '%s\n' "$ORACLE_SSH_KEY" | tr -d '\r' > "$key_dir/key"
+          printf '%s\n' "$ORACLE_KNOWN_HOSTS" | tr -d '\r' > "$key_dir/known_hosts"
+          ssh_options=(-i "$key_dir/key" -o "UserKnownHostsFile=$key_dir/known_hosts"
+            -o StrictHostKeyChecking=yes -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=15)
+          target="$ORACLE_USER@$ORACLE_HOST"
+          incoming=$(ssh "${ssh_options[@]}" "$target" \
+            'mkdir -p "$HOME/apps/qube-backend/releases" && mktemp -d "$HOME/apps/qube-backend/releases/.incoming.XXXXXXXX"')
+          [[ "$incoming" =~ ^/[a-zA-Z0-9_./-]+/releases/\.incoming\.[a-zA-Z0-9]+$ ]]
+          scp "${ssh_options[@]}" "$RUNNER_TEMP/qube-backend.tar.gz" \
+            backend/deploy/oracle-release.sh "$target:$incoming/"
+          release="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          ssh "${ssh_options[@]}" "$target" bash "$incoming/oracle-release.sh" "$incoming" "$release"
