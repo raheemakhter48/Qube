@@ -1,0 +1,793 @@
+import { connectSpotify } from './spotify.js';
+import { readLikedSongs } from './csv.js';
+import { openVault, sealVault } from './vault.js';
+
+export function mountPlayer(root) {
+  const lifecycle = new AbortController();
+  const get = (id) => root.querySelector(`#${id}`);
+  const listen = (id, event, handler) => get(id).addEventListener(event, handler, { signal: lifecycle.signal });
+  const audio = get('audio');
+  let signedIn = false;
+  let authVersion = 0;
+  let spotify;
+  let spotifyConnection;
+  let saved;
+  let vault;
+  let cloud = { likes: [], playlists: [] };
+  let authMode = 'login';
+  let busy = false;
+  let searchVersion = 0;
+  let playVersion = 0;
+  let queue = [];
+  let current = -1;
+
+  // Phase 00 versioned (v1) event tracking matching Flutter's contract
+  const sessionId = `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  const CONSENT_KEY = 'qube_analytics_consent';
+  let analyticsConsent = globalThis.localStorage?.getItem(CONSENT_KEY) === 'true';
+  let pendingEvents = [];
+  let activeTrackMilestones = { trackId: null, m50: false, m90: false };
+
+  function makeEventId() {
+    return `evt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  async function sendEvent(track, eventName, options = {}) {
+    if (!analyticsConsent || !track?.id) return;
+    const durationMs = Number.isFinite(audio.duration) && audio.duration > 0
+      ? Math.round(audio.duration * 1000)
+      : (track.durationSeconds ? Math.round(track.durationSeconds * 1000) : null);
+    const playedMs = Number.isFinite(audio.currentTime) && audio.currentTime > 0
+      ? Math.round(audio.currentTime * 1000)
+      : 0;
+    const completionRatio = durationMs && durationMs > 0
+      ? Math.max(0, Math.min(1, playedMs / durationMs))
+      : 0;
+    const isNonSkipFailure = eventName === 'stream_error' ||
+      eventName === 'interruption' ||
+      eventName === 'buffering' ||
+      options.skipReason === 'stream_error' ||
+      options.skipReason === 'interruption' ||
+      options.skipReason === 'buffering';
+
+    const payload = {
+      schema_version: 'v1',
+      event_id: options.eventId ?? makeEventId(),
+      session_id: sessionId,
+      track_id: track.id,
+      event: eventName,
+      duration_ms: durationMs,
+      played_ms: playedMs,
+      completion_ratio: completionRatio,
+      liked: typeof options.liked === 'boolean' ? options.liked : null,
+      skipped: isNonSkipFailure ? false : eventName === 'skip',
+      skip_reason: options.skipReason ?? null,
+      source: options.source ?? 'web_player',
+      impression_id: options.impressionId ?? null,
+      queue_position: typeof options.queuePosition === 'number' ? options.queuePosition : (current >= 0 ? current : null),
+      device: 'web',
+      local_hour: new Date().getHours(),
+      language: options.language ?? null,
+      model_version: 'v1',
+      timestamp: new Date().toISOString(),
+    };
+
+    if (!signedIn) return;
+    const version = authVersion;
+    try {
+      await api('events', 'POST', payload);
+      if (version === authVersion && pendingEvents.length) {
+        const batch = pendingEvents.splice(0, pendingEvents.length);
+        for (const item of batch) {
+          if (version !== authVersion) break;
+          try {
+            await api('events', 'POST', item);
+          } catch {
+            if (version === authVersion && pendingEvents.length < 200) pendingEvents.push(item);
+            break;
+          }
+        }
+      }
+    } catch {
+      if (version === authVersion && pendingEvents.length < 200) pendingEvents.push(payload);
+    }
+  }
+
+  async function api(path, method = 'GET', body) {
+    const headers = {};
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    let response;
+    try {
+      response = await fetch(`/qube-api/${path}`, {
+        method, headers, body: JSON.stringify(body), cache: 'no-store', redirect: 'error', signal: lifecycle.signal,
+      });
+    } catch (error) {
+      if (lifecycle.signal.aborted) throw error;
+      throw new Error('Cannot reach the Qube API. Check the API address and server.');
+    }
+    const data = await response.json();
+    if (response.status === 401 && signedIn) clearAccount();
+    if (!response.ok) throw new Error(
+      typeof data.message === 'string' ? data.message : 'Qube could not complete this request.',
+    );
+    return data;
+  }
+
+  async function libraryAction(action, statusId = 'library-status') {
+    if (busy) return;
+    busy = true;
+    const controls = ['account', 'unlock', 'library', 'logout', 'cloud-library', 'save-playlist'].map(get);
+    controls.forEach((element) => { element.inert = true; });
+    const status = get(statusId);
+    status.textContent = '';
+    try {
+      await action();
+    } catch (error) {
+      if (!lifecycle.signal.aborted) status.textContent = error.message;
+    } finally {
+      busy = false;
+      controls.forEach((element) => { element.inert = false; });
+    }
+  }
+
+  function trackRow(track) {
+    const row = document.createElement('li');
+    const details = document.createElement('div');
+    const title = document.createElement('strong');
+    const artist = document.createElement('small');
+    const cover = document.createElement('span');
+    cover.className = 'cover';
+    cover.setAttribute('aria-hidden', 'true');
+    cover.textContent = '♫';
+    if (typeof track.artwork === 'string' && /^https:\/\//i.test(track.artwork)) {
+      const image = document.createElement('img');
+      image.alt = '';
+      image.loading = 'lazy';
+      image.referrerPolicy = 'no-referrer';
+      image.src = track.artwork;
+      image.addEventListener('error', () => image.remove(), { once: true });
+      cover.append(image);
+    }
+    title.textContent = track.title;
+    artist.textContent = track.artist;
+    details.append(title, artist);
+    row.append(cover, details);
+    return row;
+  }
+
+  function addButton(row, label, action) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.addEventListener('click', action);
+    row.append(button);
+  }
+
+  function renderLibrary() {
+    get('library-guest').hidden = signedIn;
+    get('private-library').hidden = !signedIn;
+    get('logout').hidden = !signedIn;
+    get('open-account').hidden = signedIn;
+    get('unlock').hidden = !signedIn || Boolean(vault);
+    get('library').hidden = !vault;
+    get('cloud-library').hidden = !signedIn;
+    get('save-playlist').hidden = !signedIn || !queue.length;
+    const creating = Boolean(saved && !saved.envelope);
+    get('confirm-label').hidden = !creating;
+    get('unlock').elements.confirmation.disabled = !creating;
+    get('unlock').elements.confirmation.required = creating;
+    get('unlock-button').textContent = creating ? 'Create encrypted library' : 'Unlock library';
+    get('passphrase-note').textContent = creating
+      ? 'Choose a separate passphrase of at least 16 characters. Qube cannot recover it.'
+      : 'Enter the passphrase you chose for this library.';
+    const count = vault?.tracks.length ?? 0;
+    get('imported-songs-title').textContent = `Imported songs (${count})`;
+    get('add-to-app').disabled = count === 0;
+    renderImportedSongs();
+  }
+
+  function renderImportedSongs() {
+    const list = get('liked');
+    list.replaceChildren();
+    if (!get('imported-songs').open) return;
+    const tracks = vault?.tracks ?? [];
+    for (const track of tracks) {
+      const row = trackRow(track);
+      if (track.id) addButton(row, 'Play', () => {
+        const linked = tracks.filter((item) => item.id);
+        void play(linked, linked.indexOf(track));
+      });
+      addButton(row, track.id ? 'Change match' : 'Find match', () => {
+        const query = `${track.title} ${track.artist}`.slice(0, 120);
+        get('query').value = query;
+        void search(query, track);
+      });
+      list.append(row);
+    }
+  }
+
+  async function refreshCloud(openPlaylistId) {
+    cloud = await api('library');
+    renderCloud(openPlaylistId);
+  }
+
+  function sourceLink(key) {
+    const spotify = /^spotify-link:([A-Za-z0-9]{22})$/.exec(key ?? '');
+    if (spotify) return ['Open on Spotify', `https://open.spotify.com/playlist/${spotify[1]}`];
+    const youtube = /^youtube-link:([A-Za-z0-9_-]{10,100})$/.exec(key ?? '');
+    if (youtube) return ['Open in YouTube Music', `https://music.youtube.com/playlist?list=${youtube[1]}`];
+    return null;
+  }
+
+  function renderCloud(openPlaylistId) {
+    const likes = get('cloud-likes');
+    const playlists = get('cloud-playlists');
+    likes.replaceChildren();
+    playlists.replaceChildren();
+    for (const [index, track] of cloud.likes.entries()) {
+      const row = trackRow(track);
+      addButton(row, 'Play', () => void play(cloud.likes, index));
+      addButton(row, 'Unlike', () => void libraryAction(async () => {
+        await api('likes', 'POST', { trackId: track.id, liked: false });
+        await refreshCloud();
+      }));
+      likes.append(row);
+    }
+    if (!cloud.likes.length) {
+      const empty = document.createElement('li');
+      empty.textContent = 'No cloud likes yet.';
+      likes.append(empty);
+    }
+    for (const playlist of cloud.playlists) {
+      const details = document.createElement('details');
+      details.open = openPlaylistId === playlist.id;
+      const summary = document.createElement('summary');
+      summary.textContent = `${playlist.name} · ${playlist.tracks.length} tracks`;
+      details.append(summary);
+      const source = sourceLink(playlist.sourceKey);
+      if (source) {
+        const link = document.createElement('a');
+        [link.textContent, link.href] = source;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        details.append(link);
+      }
+      const tracks = document.createElement('ul');
+      tracks.className = 'track-list';
+      const playable = playlist.tracks.filter((track) => !track.unavailable);
+      let playableIndex = 0;
+      for (const track of playlist.tracks) {
+        const row = trackRow(track);
+        if (track.unavailable) {
+          const status = document.createElement('small');
+          status.textContent = 'Unavailable in source';
+          row.append(status);
+        } else {
+          const index = playableIndex++;
+          addButton(row, 'Play', () => void play(playable, index));
+        }
+        tracks.append(row);
+      }
+      details.append(tracks);
+      playlists.append(details);
+    }
+    if (!cloud.playlists.length) playlists.textContent = 'No cloud playlists yet.';
+  }
+
+  function addCloudLike(row, track) {
+    addButton(row, 'Like', () => {
+      if (!signedIn) {
+        openAuth();
+        return;
+      }
+      void libraryAction(async () => {
+        await api('likes', 'POST', { trackId: track.id, liked: true });
+        void sendEvent(track, 'like', { liked: true, source: 'catalog' });
+        await refreshCloud();
+        const buttons = row.querySelectorAll('button');
+        for (const button of buttons) {
+          if (button.textContent === 'Like') button.textContent = 'Liked';
+        }
+      });
+    });
+  }
+
+  async function saveTracks(tracks) {
+    const envelope = await sealVault(vault, tracks);
+    const { revision } = await api('web-vault', 'PUT', { envelope, revision: saved.revision });
+    saved = { envelope, revision };
+    vault.tracks = tracks;
+    renderLibrary();
+  }
+
+  function lock() {
+    vault = undefined;
+    get('imported-songs').open = false;
+    searchVersion++;
+    playVersion++;
+    get('search').reset();
+    get('results').replaceChildren();
+    get('catalog-status').textContent = '';
+    queue = [];
+    current = -1;
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+    get('next').disabled = true;
+    get('previous').disabled = true;
+    renderQueue();
+    get('now-playing').textContent = 'Nothing playing';
+    get('play-status').textContent = '';
+    renderLibrary();
+  }
+
+  function clearAccount() {
+    authVersion++;
+    signedIn = false;
+    pendingEvents = [];
+    spotifyConnection?.abort();
+    spotify = undefined;
+    saved = undefined;
+    cloud = { likes: [], playlists: [] };
+    get('spotify-status').textContent = '';
+    get('csv-status').textContent = '';
+    get('connect-spotify').textContent = 'Connect Spotify';
+    get('identity').textContent = '';
+    renderCloud();
+    lock();
+  }
+
+  function applyAccount(account, library) {
+    authVersion++;
+    signedIn = true;
+    get('identity').textContent = account.email;
+    if (library) {
+      cloud = library;
+      renderCloud();
+    }
+    renderLibrary();
+  }
+
+  async function restoreAccount() {
+    const controls = [get('open-account'), get('library-sign-in')];
+    for (const control of controls) control.disabled = true;
+    try {
+      const { account, library } = await api('auth/session');
+      if (account && !lifecycle.signal.aborted) {
+        applyAccount(account, library);
+        showPanel('library');
+        saved = await api('web-vault');
+        renderLibrary();
+      }
+    } catch (error) {
+      if (!lifecycle.signal.aborted) get('library-status').textContent = error.message;
+    } finally {
+      for (const control of controls) control.disabled = false;
+    }
+  }
+
+  function setPasswordVisible(visible) {
+    get('auth-password').type = visible ? 'text' : 'password';
+    get('show-password').textContent = visible ? 'Hide' : 'Show';
+    get('show-password').setAttribute('aria-pressed', String(visible));
+  }
+
+  function showAuthMode(mode) {
+    authMode = mode;
+    const register = mode === 'register';
+    get('auth-title').textContent = register ? 'Create your Qube account' : 'Sign in to Qube';
+    get('auth-submit').textContent = register ? 'Create account' : 'Sign in';
+    get('auth-switch').textContent = register ? 'Already have an account? Sign in' : 'Create a Qube account';
+    get('auth-password').autocomplete = register ? 'new-password' : 'current-password';
+    if (register) get('auth-password').minLength = 12;
+    else get('auth-password').removeAttribute('minlength');
+    get('auth-password').value = '';
+    get('password-hint').hidden = !register;
+    get('auth-status').textContent = '';
+    setPasswordVisible(false);
+  }
+
+  function openAuth() {
+    const dialog = get('auth-screen');
+    if (dialog.open || get('open-account').disabled) return;
+    showAuthMode('login');
+    dialog.showModal();
+    get('auth-email').focus();
+  }
+
+  listen('auth-switch', 'click', () => showAuthMode(authMode === 'login' ? 'register' : 'login'));
+  listen('show-password', 'click', () => setPasswordVisible(get('auth-password').type === 'password'));
+  listen('close-auth', 'click', () => {
+    if (!busy) get('auth-screen').close();
+  });
+  listen('auth-screen', 'cancel', (event) => {
+    if (busy) event.preventDefault();
+  });
+  listen('auth-screen', 'close', () => {
+    get('auth-password').value = '';
+    setPasswordVisible(false);
+  });
+  listen('account', 'submit', (event) => {
+    event.preventDefault();
+    void libraryAction(async () => {
+      if (!globalThis.crypto?.subtle) throw new Error('Use HTTPS or a localhost address to sign in.');
+      const fields = get('account').elements;
+      const email = fields.email.value.trim();
+      const password = fields.password.value;
+      fields.password.value = '';
+      const account = await api(`auth/${authMode}`, 'POST', { email, password });
+      applyAccount(account);
+      get('auth-screen').close();
+      showPanel('library');
+      get('library-title').focus();
+      const results = await Promise.allSettled([
+        refreshCloud(),
+        api('web-vault').then((data) => {
+          saved = data;
+          renderLibrary();
+        }),
+      ]);
+      if (results.some((result) => result.status === 'rejected')) {
+        get('library-status').textContent = 'Signed in. Refresh the cloud library or retry unlocking the private library.';
+      }
+    }, 'auth-status');
+  });
+
+  listen('unlock', 'submit', (event) => {
+    event.preventDefault();
+    void libraryAction(async () => {
+      const fields = get('unlock').elements;
+      const passphrase = fields.passphrase.value;
+      const confirmation = fields.confirmation.value;
+      get('unlock').reset();
+      saved = await api('web-vault');
+      renderLibrary();
+      if (!saved.envelope && (passphrase.length < 16 || passphrase !== confirmation)) {
+        throw new Error('Enter the same passphrase of at least 16 characters in both fields.');
+      }
+      vault = await openVault(passphrase, saved.envelope);
+      if (!saved.envelope) {
+        try {
+          await saveTracks([]);
+        } catch (error) {
+          vault = undefined;
+          throw error;
+        }
+      }
+      renderLibrary();
+    }, 'csv-status');
+  });
+
+  listen('lock', 'click', () => {
+    lock();
+    get('csv-status').textContent = 'Library locked.';
+  });
+  listen('logout', 'click', () => {
+    void libraryAction(async () => {
+      try {
+        await api('auth/logout', 'POST');
+      } finally {
+        clearAccount();
+      }
+    });
+  });
+
+  listen('csv', 'change', (event) => {
+    const file = event.target.files[0];
+    event.target.value = '';
+    if (!file) return;
+    void libraryAction(async () => {
+      if (file.size > 5 * 1024 * 1024) throw new Error('Choose a CSV up to 5 MB.');
+      const { tracks, skipped } = readLikedSongs(await file.text());
+      const key = (track) => JSON.stringify([track.title, track.artist]).normalize('NFC').toLowerCase();
+      const merged = new Map(vault.tracks.map((track) => [key(track), track]));
+      const previousCount = merged.size;
+      let updated = 0;
+      for (const track of tracks) {
+        const id = key(track);
+        const existing = merged.get(id);
+        if (!existing) merged.set(id, track);
+        else {
+          const next = { ...existing, ...track };
+          if (JSON.stringify(existing) !== JSON.stringify(next)) {
+            updated++;
+            merged.set(id, next);
+          }
+        }
+      }
+      const added = merged.size - previousCount;
+      if (added || updated) await saveTracks([...merged.values()]);
+      get('csv-status').textContent =
+        `Added ${added} tracks. Updated ${updated}. Skipped ${skipped} incomplete rows.`;
+    }, 'csv-status');
+  });
+
+  listen('imported-songs', 'toggle', renderImportedSongs);
+  listen('add-to-app', 'click', () => {
+    if (!vault?.tracks.length) return;
+    void libraryAction(async () => {
+      const tracks = vault.tracks.map((track) => track.id
+        ? { trackId: track.id }
+        : { title: track.title, artist: track.artist, durationSeconds: track.durationSeconds,
+            album: track.album, isrc: track.isrc });
+      const result = await api('library/imported-likes', 'PUT', { tracks });
+      get('csv-status').textContent = `${result.count} songs added. Open Library → Imported in Qube mobile.`;
+    }, 'csv-status');
+  });
+
+  async function search(query, imported) {
+    showPanel('search');
+    const version = ++searchVersion;
+    const results = get('results');
+    results.replaceChildren();
+    get('catalog-status').textContent = 'Searching…';
+    try {
+      const { tracks } = await api(`search?q=${encodeURIComponent(query.trim())}`);
+      if (version !== searchVersion) return;
+      const playable = tracks.filter((track) => track.streamable);
+      get('catalog-status').textContent = playable.length
+        ? (imported ? 'Choose the correct recording for your imported song.' : '')
+        : 'No playable recordings found.';
+      for (const [index, track] of playable.entries()) {
+        const row = trackRow(track);
+        addButton(row, 'Play', () => void play(playable, index));
+        addCloudLike(row, track);
+        if (imported) addButton(row, 'Link recording', () => {
+          void libraryAction(async () => {
+            const position = vault?.tracks.findIndex((item) =>
+              item.title === imported.title && item.artist === imported.artist);
+            if (position === undefined || position < 0) throw new Error('Unlock your library first.');
+            const updated = [...vault.tracks];
+            updated[position] = { ...updated[position], id: track.id };
+            await saveTracks(updated);
+            get('library-status').textContent = `Linked ${imported.title}.`;
+          });
+        });
+        results.append(row);
+      }
+    } catch (error) {
+      if (version === searchVersion) get('catalog-status').textContent = error.message;
+    }
+  }
+
+  async function play(tracks, index) {
+    const track = tracks[index];
+    if (!track) return;
+    const version = ++playVersion;
+    queue = tracks;
+    current = index;
+    get('next').disabled = current + 1 >= queue.length;
+    get('previous').disabled = current <= 0;
+    renderQueue();
+    get('now-playing').textContent = track.title;
+    get('play-status').textContent = 'Loading…';
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+    try {
+      const { sources } = await api(`playback/${encodeURIComponent(track.id)}`);
+      if (version !== playVersion) return;
+      const source = sources.find(({ url }) => /^https:\/\//i.test(url));
+      if (!source) throw new Error('This recording has no available stream.');
+      audio.src = source.url;
+      await audio.play();
+      activeTrackMilestones = { trackId: track.id, m50: false, m90: false };
+      void sendEvent(track, 'play', { queuePosition: index });
+      if (version === playVersion) get('play-status').textContent = '';
+    } catch (error) {
+      if (version === playVersion) {
+        get('play-status').textContent =
+          error.name === 'NotAllowedError' ? 'Press play to start the track.' : error.message;
+        if (error.name !== 'NotAllowedError') {
+          void sendEvent(track, 'stream_error', { skipReason: 'stream_error', queuePosition: index });
+        }
+      }
+    }
+  }
+
+  function renderQueue() {
+    const list = get('queue-list');
+    list.replaceChildren();
+    get('queue-empty').hidden = queue.length > 0;
+    get('save-playlist').hidden = !signedIn || !queue.length;
+    for (const [index, track] of queue.entries()) {
+      const row = trackRow(track);
+      if (index === current) row.setAttribute('aria-current', 'true');
+      addButton(row, index === current ? 'Replay' : 'Play', () => {
+        if (index === current) void sendEvent(track, 'repeat', { queuePosition: index });
+        void play(queue, index);
+      });
+      addCloudLike(row, track);
+      list.append(row);
+    }
+  }
+
+  function showPanel(active) {
+    for (const panel of ['home', 'search', 'library', 'queue']) {
+      get(`${panel}-panel`).hidden = panel !== active;
+      const button = get(`nav-${panel}`);
+      if (panel === active) button.setAttribute('aria-current', 'page');
+      else button.removeAttribute('aria-current');
+    }
+  }
+
+  async function loadTrending() {
+    const status = get('home-status');
+    const list = get('trending');
+    status.textContent = 'Loading tracks…';
+    try {
+      let playable = [];
+      try {
+        const home = await api('home');
+        if (lifecycle.signal.aborted) return;
+        const recs = Array.isArray(home.recommendations) ? home.recommendations : [];
+        const trend = Array.isArray(home.trending) ? home.trending : [];
+        playable = [...recs, ...trend].filter((track) => track.streamable).slice(0, 12);
+      } catch {
+        const { tracks } = await api('trending');
+        if (lifecycle.signal.aborted) return;
+        playable = tracks.filter((track) => track.streamable).slice(0, 12);
+      }
+      list.replaceChildren();
+      const impressionId = makeEventId();
+      for (const [index, track] of playable.entries()) {
+        const row = trackRow(track);
+        addButton(row, 'Play', () => void play(playable, index));
+        addCloudLike(row, track);
+        list.append(row);
+        void sendEvent(track, 'impression', { source: 'home', impressionId, queuePosition: index });
+      }
+      status.textContent = playable.length ? '' : 'No trending tracks available. Try searching the catalog.';
+    } catch (error) {
+      if (!lifecycle.signal.aborted) status.textContent = error.message;
+    }
+  }
+
+  for (const panel of ['home', 'search', 'library', 'queue']) {
+    listen(`nav-${panel}`, 'click', () => {
+      showPanel(panel);
+      if (panel === 'search') get('query').focus();
+    });
+  }
+  listen('open-account', 'click', openAuth);
+  listen('library-sign-in', 'click', openAuth);
+  listen('refresh-cloud', 'click', () => void libraryAction(refreshCloud));
+  function isSpotifyPlaylist() {
+    try {
+      return new URL(get('playlist-link').value).hostname === 'open.spotify.com';
+    } catch {
+      return false;
+    }
+  }
+
+  function updatePlaylistAuthorization() {
+    get('spotify-authorization').hidden = !isSpotifyPlaylist();
+  }
+
+  listen('playlist-link', 'input', updatePlaylistAuthorization);
+  listen('playlist-link', 'change', updatePlaylistAuthorization);
+  listen('connect-spotify', 'click', () => {
+    if (!signedIn || spotifyConnection) return;
+    const button = get('connect-spotify');
+    const status = get('spotify-status');
+    const connection = new AbortController();
+    spotifyConnection = connection;
+    spotify = undefined;
+    button.disabled = true;
+    status.textContent = 'Approve playlist access in the Spotify window.';
+    void connectSpotify(connection.signal).then((session) => {
+      if (connection.signal.aborted) return;
+      spotify = session;
+      button.textContent = 'Reconnect Spotify';
+      status.textContent = 'Spotify connected. You can import the playlist now.';
+    }).catch((error) => {
+      if (!connection.signal.aborted) {
+        button.textContent = 'Connect Spotify';
+        status.textContent = error.message;
+      }
+    }).finally(() => {
+      spotifyConnection = undefined;
+      button.disabled = false;
+    });
+  });
+  listen('playlist-import-form', 'submit', (event) => {
+    event.preventDefault();
+    if (!signedIn) return;
+    void libraryAction(async () => {
+      const status = get('playlist-import-status');
+      const spotifyPlaylist = isSpotifyPlaylist();
+      if (spotifyPlaylist && (!spotify || spotify.expiresAt <= Date.now() + 60_000)) {
+        updatePlaylistAuthorization();
+        status.textContent = 'Select Connect Spotify before importing this playlist.';
+        return;
+      }
+      status.textContent = 'Reading playlist pages…';
+      try {
+        const imported = await api('library/import-link', 'POST', {
+          url: get('playlist-link').value.trim(),
+          spotifyAccessToken: spotifyPlaylist ? spotify.token : undefined,
+        });
+        status.textContent = `Imported ${imported.count} tracks into “${imported.name}”.` +
+          (imported.unavailable ? ` ${imported.unavailable} unavailable in the source.` : '');
+        await refreshCloud(imported.id);
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    });
+  });
+  listen('save-playlist', 'submit', (event) => {
+    event.preventDefault();
+    const name = get('playlist-name').value.trim();
+    const tracks = queue.map(({ id }) => ({ trackId: id }));
+    if (!name || !tracks.length) return;
+    void libraryAction(async () => {
+      const status = get('playlist-status');
+      status.textContent = 'Saving…';
+      try {
+        await api('library/import', 'POST', { name, tracks });
+        for (const track of queue) {
+          void sendEvent(track, 'save', { source: 'playlist_save' });
+        }
+        get('save-playlist').reset();
+        status.textContent = 'Saved to your Qube account.';
+      } catch (error) {
+        status.textContent = error.message;
+        return;
+      }
+      await refreshCloud();
+    });
+  });
+  listen('browse', 'click', () => {
+    if (!get('trending').children.length) void loadTrending();
+    get('trending-title').scrollIntoView({ block: 'start', behavior: 'smooth' });
+  });
+  listen('search', 'submit', (event) => {
+    event.preventDefault();
+    void search(get('query').value);
+  });
+  listen('next', 'click', () => {
+    const active = queue[current];
+    if (active && audio.getAttribute('src')) {
+      void sendEvent(active, 'skip', { skipReason: 'user', queuePosition: current });
+    }
+    void play(queue, current + 1);
+  });
+  listen('previous', 'click', () => void play(queue, current - 1));
+  listen('audio', 'timeupdate', () => {
+    const active = queue[current];
+    if (!active || activeTrackMilestones.trackId !== active.id) return;
+    if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
+    const ratio = audio.currentTime / audio.duration;
+    if (!activeTrackMilestones.m50 && ratio >= 0.5) {
+      activeTrackMilestones.m50 = true;
+      void sendEvent(active, 'milestone_50', { queuePosition: current });
+    }
+    if (!activeTrackMilestones.m90 && ratio >= 0.9) {
+      activeTrackMilestones.m90 = true;
+      void sendEvent(active, 'milestone_90', { queuePosition: current });
+    }
+  });
+  listen('audio', 'ended', () => {
+    const active = queue[current];
+    if (active) void sendEvent(active, 'playback_completed', { queuePosition: current });
+    void play(queue, current + 1);
+  });
+  listen('audio', 'error', () => {
+    const active = queue[current];
+    if (active && audio.getAttribute('src')) {
+      void sendEvent(active, 'stream_error', { skipReason: 'stream_error', queuePosition: current });
+    }
+    if (audio.getAttribute('src')) get('play-status').textContent = 'The stream could not play. Select the track to retry.';
+  });
+  void restoreAccount();
+  void loadTrending();
+  return () => {
+    spotifyConnection?.abort();
+    lifecycle.abort();
+    searchVersion++;
+    playVersion++;
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+  };
+}
