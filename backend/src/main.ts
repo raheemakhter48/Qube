@@ -31,7 +31,8 @@ async function start() {
     .split(',').map((origin) => origin.trim()).filter(Boolean);
   app.enableCors({
     origin: webOrigins,
-    methods: ['GET', 'POST', 'PUT', 'OPTIONS'],
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Authorization', 'Content-Type'],
   });
   app.enableShutdownHooks();
