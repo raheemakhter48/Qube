@@ -1,0 +1,16 @@
+{
+  "name": "Qube Web Player",
+  "short_name": "Qube",
+  "description": "Explore music, build a queue, and listen in Qube.",
+  "start_url": "/#home",
+  "display": "standalone",
+  "background_color": "#000000",
+  "theme_color": "#1ed760",
+  "icons": [
+    {
+      "src": "/qube-logo.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg"
+    }
+  ]
+}

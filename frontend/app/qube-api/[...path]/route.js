@@ -4,9 +4,10 @@ import { apiOrigin } from '../../../config.js';
 const cookieName = 'qube_session';
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
 const allowed = {
-  GET: /^(?:auth\/session|library|web-vault|home|trending|search|playback\/[^/]+)$/,
-  POST: /^(?:auth\/(?:login|register|logout)|events|likes|library\/import(?:-link)?)$/,
-  PUT: /^(?:web-vault|library\/imported-likes)$/,
+  GET: /^(?:auth\/session|library|web-vault|home|trending|search|queue|profile\/taste|mixes\/(?:daily|discover)|radio\/[^/]+|lyrics\/[^/]+|playback\/[^/]+)$/,
+  POST: /^(?:auth\/(?:login|register|logout)|events|likes|feedback|profile\/reset|recommendations\/next|library\/import(?:-link)?)$/,
+  PUT: /^(?:web-vault|queue|profile\/preferences|library\/imported-likes)$/,
+  DELETE: /^(?:events)$/,
 };
 
 function json(data, status = 200) {
@@ -78,7 +79,7 @@ async function forward(request, { params }) {
   const restoring = path === 'auth/session';
   const loggingOut = path === 'auth/logout';
   const authenticating = path === 'auth/login' || path === 'auth/register';
-  if (!session && restoring) return clearCookie(request, json({ account: null }));
+  if (!session && restoring) return json({ account: null });
   if (!session && loggingOut) return clearCookie(request, json({ signedOut: true }));
 
   const apiPath = restoring ? 'library' : parts.map(encodeURIComponent).join('/');
@@ -96,9 +97,9 @@ async function forward(request, { params }) {
     });
     if (loggingOut) return clearCookie(request, json({ signedOut: true }));
     if (upstream.status === 401 && !authenticating) {
-      return clearCookie(request, restoring
-        ? json({ account: null })
-        : json({ message: 'Your session expired. Sign in again.' }, 401));
+      return restoring
+        ? clearCookie(request, json({ account: null }))
+        : json({ message: 'This request needs a valid Qube session.' }, 401);
     }
     const data = await upstream.json();
     if (!upstream.ok) return json(data, upstream.status);
@@ -125,3 +126,4 @@ async function forward(request, { params }) {
 export const GET = forward;
 export const POST = forward;
 export const PUT = forward;
+export const DELETE = forward;

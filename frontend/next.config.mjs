@@ -13,7 +13,7 @@ export default {
       headers: [
         {
           key: 'Content-Security-Policy',
-          value: "base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'; img-src 'self' https: data:; media-src https:; connect-src 'self' https://accounts.spotify.com",
+          value: `base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'; img-src 'self' https: data:; media-src https:; connect-src 'self' ${api.origin} https://accounts.spotify.com`,
         },
         { key: 'Referrer-Policy', value: 'no-referrer' },
         { key: 'X-Content-Type-Options', value: 'nosniff' },
